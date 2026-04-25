@@ -116,7 +116,18 @@ for var in ARCHIVE_SIFT_MAX_FILES ARCHIVE_SIFT_MAX_FILE_BYTES ARCHIVE_SIFT_MAX_T
   fi
 done
 
-STAGING_DIR="$(mktemp -d)"
+if [[ "$OUTPUT_MODE" == "dir" ]]; then
+  output_parent="$(dirname "$OUTPUT")"
+  STAGING_DIR="$(mktemp -d "$output_parent/.archive-sift-staging.XXXXXX")" || {
+    echo "Error: cannot create staging directory under $output_parent" >&2
+    exit 1
+  }
+else
+  STAGING_DIR="$(mktemp -d)" || {
+    echo "Error: cannot create staging directory" >&2
+    exit 1
+  }
+fi
 chmod 700 "$STAGING_DIR"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 
