@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="local/archive-sift:latest"
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+portable_realpath() {
+  local target="$1"
+  if [ -d "$target" ]; then
+    (cd "$target" && pwd -P)
+  elif [ -d "$(dirname "$target")" ]; then
+    local dir base
+    dir="$(cd "$(dirname "$target")" && pwd -P)"
+    base="$(basename "$target")"
+    printf '%s/%s\n' "$dir" "$base"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+human_bytes() {
+  local bytes="$1"
+  if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
+    local whole=$((bytes / 1073741824))
+    local frac=$(( (bytes % 1073741824) * 10 / 1073741824 ))
+    printf '%d.%dGiB\n' "$whole" "$frac"
+  elif [ "$bytes" -ge 1048576 ] 2>/dev/null; then
+    local whole=$((bytes / 1048576))
+    local frac=$(( (bytes % 1048576) * 10 / 1048576 ))
+    printf '%d.%dMiB\n' "$whole" "$frac"
+  elif [ "$bytes" -ge 1024 ] 2>/dev/null; then
+    local whole=$((bytes / 1024))
+    local frac=$(( (bytes % 1024) * 10 / 1024 ))
+    printf '%d.%dKiB\n' "$whole" "$frac"
+  else
+    printf '%sB\n' "$bytes"
+  fi
+}
+
+validate_uint() {
+  [[ "$2" =~ ^[0-9]+$ ]] || { echo "Error: $1 must be a non-negative integer, got '$2'" >&2; exit 1; }
+}
+
+INPUT=""
+OUTPUT=""
+PATTERN=""
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: archive-sift --input <path> --output <path> [--pattern <regex>]
+
+Extract suspicious files from archives for malware analysis.
+All processing runs inside an isolated Docker container with no
+network access.
+
+If --output ends with .zip, the tool produces a ZIP archive.
+Otherwise, it writes extracted files to a directory.
+Both modes generate a manifest with SHA-256 hashes.
+
+Options:
+  --input    Path to an archive file or directory containing archives
+  --output   Path for the output (ZIP file or directory)
+  --pattern  Override the default suspicious file extension regex
+
+Examples:
+  archive-sift --input /downloads/game.iso --output suspicious.zip
+  archive-sift --input /downloads/game.iso --output /tmp/extracted
+  archive-sift --input /downloads/games/ --output suspicious.zip
+  archive-sift --input game.7z --output out.zip --pattern '\.(exe|dll)$'
+USAGE
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input|--output|--pattern)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires a value" >&2; usage; }
+      ;;
+  esac
+  case "$1" in
+    --input)  INPUT="$2";   shift 2 ;;
+    --output) OUTPUT="$2";  shift 2 ;;
+    --pattern) PATTERN="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) echo "Error: unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+[[ -z "$INPUT" ]]  && { echo "Error: --input is required" >&2; usage; }
+[[ -z "$OUTPUT" ]] && { echo "Error: --output is required" >&2; usage; }
+
+INPUT="$(portable_realpath "$INPUT")"
+
+if [[ ! -e "$INPUT" ]]; then
+  echo "Error: input path does not exist: $INPUT" >&2
+  exit 1
+fi
+
+mkdir -p "$(dirname "$OUTPUT")"
+OUTPUT="$(portable_realpath "$OUTPUT")"
+
+case "$OUTPUT" in
+  *.[zZ][iI][pP])
+    OUTPUT_MODE="zip"
+    OUTPUT_NAME="$(basename "$OUTPUT")"
+    ;;
+  *)
+    OUTPUT_MODE="dir"
+    OUTPUT_NAME="output"
+    ;;
+esac
+
+for var in ARCHIVE_SIFT_MAX_FILES ARCHIVE_SIFT_MAX_FILE_BYTES ARCHIVE_SIFT_MAX_TOTAL_BYTES ARCHIVE_SIFT_TIMEOUT ARCHIVE_SIFT_MAX_NEST_DEPTH; do
+  if [[ -n "${!var+x}" ]]; then
+    validate_uint "$var" "${!var}"
+  fi
+done
+
+STAGING_DIR="$(mktemp -d)"
+chmod 700 "$STAGING_DIR"
+trap 'rm -rf "$STAGING_DIR"' EXIT
+
+if ! docker image inspect "$IMAGE_NAME" > /dev/null 2>&1; then
+  echo "[*] Building Docker image ($IMAGE_NAME)..."
+  docker build -t "$IMAGE_NAME" "$SCRIPT_DIR"
+fi
+
+SECCOMP_PATH="${ARCHIVE_SIFT_SECCOMP_PATH:-$SCRIPT_DIR/docker/seccomp.json}"
+
+DOCKER_ARGS=(
+  docker run --rm
+  --name "archive-sift-$$"
+  --network=none
+  --read-only
+  --tmpfs "/tmp:size=2g,mode=1777"
+  --memory=4g
+  --memory-swap=4g
+  --cpus=2
+  --pids-limit=256
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+  --user "$(id -u):$(id -g)"
+)
+
+if [[ "$SECCOMP_PATH" == "unconfined" ]]; then
+  DOCKER_ARGS+=(--security-opt seccomp=unconfined)
+else
+  DOCKER_ARGS+=(--security-opt "seccomp=$SECCOMP_PATH")
+fi
+
+for var in ARCHIVE_SIFT_MAX_FILES ARCHIVE_SIFT_MAX_FILE_BYTES ARCHIVE_SIFT_MAX_TOTAL_BYTES ARCHIVE_SIFT_TIMEOUT ARCHIVE_SIFT_MAX_NEST_DEPTH; do
+  if [[ -n "${!var+x}" ]]; then
+    DOCKER_ARGS+=(-e "$var=${!var}")
+  fi
+done
+
+if [[ "$INPUT" == *:* ]]; then
+  echo "Error: input path contains ':', which is incompatible with Docker volume mount syntax" >&2
+  exit 1
+fi
+
+if [[ -d "$INPUT" ]]; then
+  DOCKER_ARGS+=(-v "$INPUT:/data/input:ro")
+  CONTAINER_INPUT="/data/input"
+else
+  DOCKER_ARGS+=(-v "$INPUT:/data/input/$(basename "$INPUT"):ro")
+  CONTAINER_INPUT="/data/input/$(basename "$INPUT")"
+fi
+
+if [[ "$OUTPUT_MODE" == "zip" ]]; then
+  CONTAINER_OUTPUT="/data/output/$OUTPUT_NAME"
+else
+  CONTAINER_OUTPUT="/data/output"
+fi
+
+DOCKER_ARGS+=(
+  -v "$STAGING_DIR:/data/output"
+  "$IMAGE_NAME"
+  --input "$CONTAINER_INPUT"
+  --output "$CONTAINER_OUTPUT"
+)
+
+if [[ -n "$PATTERN" ]]; then
+  DOCKER_ARGS+=(--pattern "$PATTERN")
+fi
+
+echo "[*] Running archive-sift in isolated container..."
+"${DOCKER_ARGS[@]}"
+
+if [[ "$OUTPUT_MODE" == "zip" ]]; then
+  OUTPUT_BASE="${OUTPUT_NAME%.[zZ][iI][pP]}"
+  STAGED_FILE="$STAGING_DIR/$OUTPUT_NAME"
+  STAGED_MANIFEST="$STAGING_DIR/${OUTPUT_BASE}.manifest.txt"
+  MANIFEST_DEST="${OUTPUT%.[zZ][iI][pP]}.manifest.txt"
+
+  if [[ -f "$STAGED_FILE" ]]; then
+    mv "$STAGED_FILE" "$OUTPUT"
+    [[ -f "$STAGED_MANIFEST" ]] && mv "$STAGED_MANIFEST" "$MANIFEST_DEST"
+    SIZE=$(wc -c < "$OUTPUT" 2>/dev/null) || SIZE="unknown"
+    SIZE="${SIZE#"${SIZE%%[! ]*}"}"
+    HUMAN_SIZE=$(human_bytes "$SIZE")
+    echo ""
+    echo "[*] Done: $OUTPUT ($HUMAN_SIZE)"
+    [[ -f "$MANIFEST_DEST" ]] && echo "[*] Manifest: $MANIFEST_DEST"
+  else
+    echo ""
+    echo "[*] No output file produced (no suspicious files found)"
+  fi
+else
+  if find "$STAGING_DIR" -mindepth 1 -maxdepth 1 | grep -q .; then
+    if [[ -e "$OUTPUT" && ! -d "$OUTPUT" ]]; then
+      echo "Error: output path exists and is not a directory: $OUTPUT" >&2
+      exit 1
+    fi
+    find "$STAGING_DIR" -type l -delete 2>/dev/null || true
+    if [[ -d "$OUTPUT" ]]; then
+      find "$OUTPUT" -mindepth 1 -delete 2>/dev/null || true
+    fi
+    mkdir -p "$OUTPUT"
+    cp -rL "$STAGING_DIR"/. "$OUTPUT"/
+    echo ""
+    echo "[*] Done: $OUTPUT"
+    [[ -f "$OUTPUT/manifest.txt" ]] && echo "[*] Manifest: $OUTPUT/manifest.txt"
+  else
+    echo ""
+    echo "[*] No output produced (no suspicious files found)"
+  fi
+fi
