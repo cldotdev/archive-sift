@@ -463,7 +463,7 @@ echo ""
 
 if [[ "$OUTPUT_MODE" == "zip" ]]; then
   echo "[*] Packing $file_count files into ZIP..."
-  (cd "$EXTRACT_DIR" && find . -type f -print0 | sort -z | xargs -0 zip -q -- "$OUTPUT")
+  (cd "$EXTRACT_DIR" && find . -type f -print0 | sort -z | xargs -0 zip -q "$OUTPUT")
 
   manifest_path="${OUTPUT%.[zZ][iI][pP]}.manifest.txt"
   generate_manifest "$EXTRACT_DIR" "$manifest_path"
