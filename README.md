@@ -87,8 +87,8 @@ The tool enforces caps to prevent resource exhaustion from crafted archives. All
 | Variable | Default | Description |
 |---|---|---|
 | `ARCHIVE_SIFT_MAX_FILES` | 10000 | Maximum number of matching files per archive |
-| `ARCHIVE_SIFT_MAX_FILE_BYTES` | 1073741824 (1 GiB) | Maximum uncompressed size of any single file |
-| `ARCHIVE_SIFT_MAX_TOTAL_BYTES` | 4294967296 (4 GiB) | Maximum total uncompressed size of all matching files |
+| `ARCHIVE_SIFT_MAX_FILE_BYTES` | 1073741824 (1 GiB) | Maximum uncompressed size of any single file (matching files and nested archives) |
+| `ARCHIVE_SIFT_MAX_TOTAL_BYTES` | 4294967296 (4 GiB) | Maximum total uncompressed size of all matching files and nested archives |
 | `ARCHIVE_SIFT_TIMEOUT` | 1800 (30 minutes) | Wall-clock timeout in seconds for extraction (per-archive cap) |
 | `ARCHIVE_SIFT_MAX_NEST_DEPTH` | 3 | Maximum nesting depth for recursive archive extraction |
 

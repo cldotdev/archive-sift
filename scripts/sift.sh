@@ -159,6 +159,7 @@ extract_archive() {
   local -a match_paths=()
   local -a match_sizes=()
   local -a nested_paths=()
+  local -a nested_sizes=()
   local rejected=0
   local current_path=""
   local current_size=""
@@ -194,6 +195,7 @@ extract_archive() {
 
     if [[ "$lc_path" =~ $ARCHIVE_EXT_REGEX ]]; then
       nested_paths+=("$current_path")
+      nested_sizes+=("${current_size:-0}")
     fi
   }
 
@@ -261,7 +263,7 @@ extract_archive() {
   local max_size=0
   local level_total=0
   local size
-  for size in "${match_sizes[@]}"; do
+  for size in "${match_sizes[@]}" "${nested_sizes[@]}"; do
     if (( size > max_size )); then
       max_size=$size
     fi
@@ -303,34 +305,46 @@ extract_archive() {
   listfile="$(mktemp)"
   printf '%s\n' "${extract_paths[@]}" > "$listfile"
 
+  local stderr_log
+  stderr_log="$(mktemp)"
+
   local extracted=0
   local bulk_rc=0
   local extract_start=$SECONDS
-  timeout -k 30 "$SIFT_TIMEOUT" 7z x -snl -o"$stage" -y -i@"$listfile" -- "$archive" > /dev/null 2>&1 || bulk_rc=$?
+  timeout -k 30 "$SIFT_TIMEOUT" 7z x -snl -o"$stage" -y -i@"$listfile" -- "$archive" > /dev/null 2>"$stderr_log" || bulk_rc=$?
   if (( bulk_rc == 0 )); then
     extracted=${#extract_paths[@]}
   elif (( bulk_rc == 124 || bulk_rc == 137 )); then
     echo "    [!] Extraction timed out after ${SIFT_TIMEOUT}s" >&2
-    rm -f "$listfile"
+    rm -f "$listfile" "$stderr_log"
     rm -rf "$stage"
     return 1
   else
+    if [[ -s "$stderr_log" ]]; then
+      echo "    [!] 7z bulk extraction stderr:" >&2
+      head -n 50 "$stderr_log" >&2
+    fi
     for p in "${extract_paths[@]}"; do
       local remaining=$(( SIFT_TIMEOUT - (SECONDS - extract_start) ))
       if (( remaining <= 0 )); then
         echo "    [!] Fallback extraction timed out after ${SIFT_TIMEOUT}s" >&2
-        rm -f "$listfile"
+        rm -f "$listfile" "$stderr_log"
         rm -rf "$stage"
         return 1
       fi
-      if timeout -k 30 "$remaining" 7z x -snl -o"$stage" -y -- "$archive" "$p" > /dev/null 2>&1; then
+      : > "$stderr_log"
+      if timeout -k 30 "$remaining" 7z x -snl -o"$stage" -y -- "$archive" "$p" > /dev/null 2>"$stderr_log"; then
         extracted=$((extracted + 1))
       else
         echo "    Warning: failed to extract: $p" >&2
+        if [[ -s "$stderr_log" ]]; then
+          echo "    [!] 7z stderr:" >&2
+          head -n 50 "$stderr_log" >&2
+        fi
       fi
     done
   fi
-  rm -f "$listfile"
+  rm -f "$listfile" "$stderr_log"
   find "$stage" -type l -delete 2>/dev/null || true
 
   if [[ $extracted -eq 0 ]]; then
@@ -449,7 +463,7 @@ echo ""
 
 if [[ "$OUTPUT_MODE" == "zip" ]]; then
   echo "[*] Packing $file_count files into ZIP..."
-  (cd "$EXTRACT_DIR" && find . -type f -print0 | sort -z | xargs -0 zip -q "$OUTPUT")
+  (cd "$EXTRACT_DIR" && find . -type f -print0 | sort -z | xargs -0 zip -q -- "$OUTPUT")
 
   manifest_path="${OUTPUT%.[zZ][iI][pP]}.manifest.txt"
   generate_manifest "$EXTRACT_DIR" "$manifest_path"
@@ -465,7 +479,7 @@ if [[ "$OUTPUT_MODE" == "zip" ]]; then
 else
   echo "[*] Copying $file_count files to output directory..."
   mkdir -p "$OUTPUT"
-  (cd "$EXTRACT_DIR" && find . -type f -print0 | xargs -0 cp --parents -t "$OUTPUT")
+  (cd "$EXTRACT_DIR" && find . -type f -print0 | xargs -0 cp --parents -t "$OUTPUT" --)
 
   generate_manifest "$OUTPUT" "$OUTPUT/manifest.txt"
 
